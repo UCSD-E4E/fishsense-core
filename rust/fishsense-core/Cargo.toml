@@ -64,6 +64,11 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["ndarray
 # no network, so they are fine in the iOS static library.
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+# checkerboard: the board search runs hundreds of independent template
+# matches (FFT cross-correlations) and corner fits; rayon spreads them over
+# cores, rustfft does the transforms. Both pure Rust.
+rayon = "1"
+rustfft = "6"
 thiserror = "2.0.17"
 toml = "0.9"
 tracing = "0.1"

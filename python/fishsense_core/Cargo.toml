@@ -18,6 +18,7 @@ cc = "1"
 [dependencies]
 fishsense-core = { path = "../../rust/fishsense-core" }
 ndarray = "0.17.1"
+nalgebra = "0.33"
 numpy = "0.29.0"
 pyo3 = "0.29.0"
 pyo3-log = "0.13.4"

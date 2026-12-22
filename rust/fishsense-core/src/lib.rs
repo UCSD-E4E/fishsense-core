@@ -1,3 +1,4 @@
+pub mod checkerboard;
 pub mod errors;
 pub mod fish;
 pub mod laser;

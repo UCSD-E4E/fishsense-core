@@ -1,0 +1,13 @@
+{
+ "frame": "P1290006",
+ "crop": [
+  1160,
+  170,
+  3420,
+  1945
+ ],
+ "init": "locchk2+lattice",
+ "specificity": 1.4327515363693237,
+ "anchored": true,
+ "n_ok": 404
+}

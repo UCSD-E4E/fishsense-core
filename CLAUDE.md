@@ -31,6 +31,14 @@ src/
   fish/fish_geometry.rs            # perimeter extraction, polygon splitting, endpoint correction
   fish/fish_plane_fit.rs           # predict_keypoint_depths() — mask-bounded RANSAC plane fit + local-median fallback
   spatial/types.rs                 # ImageCoord, DepthMap newtypes
+  checkerboard/boardfit.rs         # Model-based board fit (locate -> checker search -> sheet
+                                   #   ECC -> lattice -> per-corner ECC -> visible-corner field).
+                                   #   Port of 2026-12-20_checkerboard_calibration's boardfit.py;
+                                   #   parity on 9 FSL-07 frames recorded in its PR
+  checkerboard/{imgproc,template,ecc,subpix,board}.rs
+                                   # The OpenCV calls it needs, in Rust (INTER_AREA, GaussianBlur,
+                                   #   warps, FFT masked matchTemplate, findTransformECCWithMask,
+                                   #   cornerSubPix) and the board renderer. rayon + rustfft
 ```
 
 ### Python package map
@@ -87,6 +95,9 @@ python/fishsense_core/
                                    #   beam services' automatic and shadow tracks both
                                    #   used; the shadow stage's evaluation metrics
                                    #   (angle errors vs a reference) stay in services
+    board_fit.py                   # fit_board(): the Rust board fit (checkerboard/boardfit.rs).
+                                   #   For calibration: run it on the UNRECTIFIED frame you
+                                   #   calibrate in (unlike checkerboard.py). Board in metres
     checkerboard.py                # Checkerboard corners paired with board coordinates,
                                    #   feeding plane.plane_from_correspondences. Seeds
                                    #   OpenCV's per-thread RNG: a full board on seed 0
