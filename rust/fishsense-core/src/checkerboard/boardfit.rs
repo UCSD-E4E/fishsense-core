@@ -15,6 +15,9 @@
 //! 4. **Resolve the lattice**: a checker pattern is invariant to whole-square
 //!    shifts and 90° turns, so try each and keep the one the full sheet,
 //!    margins included, explains best ([`lattice_disambiguate`]).
+//!    Not in the reference: after step 7, the margin is read again where the
+//!    corners say it is, and a numbering it contradicts is moved onto the
+//!    printed squares and the corners refitted; see `numbering_offset`.
 //! 5. **Accept** the pose only if the pattern scores far better than the same
 //!    board shifted one square ([`checker_specificity`]: real boards
 //!    0.64-1.8, clutter <= 0.14).
@@ -50,6 +53,17 @@
 //! 0.36 px worst and a hand from 0.77 to 0.35, and changes nothing on a
 //! clean board; on real frames it moves corners next to occluders (median
 //! agreement with the reference 0.0004-0.03 px instead of <= 0.004).
+//! And one more fix, to the numbering: a 180° turn plus a one-square shift
+//! puts every square on one of its own shade, so only the margin tells it
+//! from the printed numbering, and at step 4's 5 px per square the margin is
+//! one blurred pixel that lens distortion moves by a third of a square. The
+//! reference numbered FSL-07's P1290002 that way (and lost a row), and this
+//! port did the same to the raw decode of P1290003 (and lost a column), both
+//! still `anchored`. `numbering_offset` reads the margin at full resolution,
+//! placed by the corners themselves; on the 9 frames it changes P1290002
+//! alone (408 corners, the reference's 387 under the index map (15 - r,
+//! 23 - c), median 0.11 px apart), and drops `anchored` on P1290008, whose
+//! top row is lost in the surface.
 //! The reference's disabled step 5 (`polish`) is not
 //! ported. The independent searches run in parallel, with ties broken in the
 //! reference's loop order, so results do not depend on thread count.
@@ -98,18 +112,32 @@ pub struct Corners {
     pub ok: Vec<bool>,
     /// Each corner's last local ECC correlation (-1 if never fitted).
     pub local_corr: Vec<f64>,
-    /// Whether a visible board edge fixes the row/column numbering. If not
-    /// (a board larger than the frame), indices are only relative: fine for
-    /// calibration, where a whole-square offset only changes the pose.
+    /// Whether the numbering is the printed one: an outer ring of squares is
+    /// visible, and the margin beyond the board's edges was read and agrees
+    /// (`numbering_offset`). If not (a board larger than the frame, or one
+    /// edge hidden), indices are only relative: fine for calibration, where
+    /// a whole-square offset only changes the pose.
     pub anchored: bool,
     /// Per-square visibility, `(rows + 2, cols + 2)`, the outer ring included.
     pub visible: Array2<bool>,
 }
 
+impl Corners {
+    /// The accepted corners' positions, `None` where not accepted.
+    fn accepted(&self) -> Vec<Option<[f64; 2]>> {
+        self.points
+            .iter()
+            .zip(&self.ok)
+            .map(|(p, &ok)| ok.then_some(*p))
+            .collect()
+    }
+}
+
 /// The result of [`fit`].
 #[derive(Clone, Debug)]
 pub struct BoardFit {
-    /// Which init won, with `+flip` / `+lattice` if those changed it.
+    /// Which init won, with `+flip` / `+lattice` / `+margin` if those
+    /// changed it.
     pub init: String,
     /// Board mm -> image px.
     pub h: Matrix3<f64>,
@@ -1682,6 +1710,126 @@ pub(crate) fn refine_corners_impl(
     }
 }
 
+// ------------------------------------------------------------------ numbering
+
+/// Mean of `gf` over the box of half-side `hw` px about `p`; NaN if the box
+/// leaves the frame.
+fn box_at(gf: &Img, p: [f64; 2], hw: f64) -> f64 {
+    let (h, w) = gf.dim();
+    let (x0, x1) = ((p[0] - hw).round(), (p[0] + hw).round());
+    let (y0, y1) = ((p[1] - hw).round(), (p[1] + hw).round());
+    if !(x0 >= 0.0 && y0 >= 0.0 && x1 < w as f64 && y1 < h as f64) || x1 < x0 || y1 < y0 {
+        return f64::NAN;
+    }
+    let v = gf.slice(s![y0 as usize..=y1 as usize, x0 as usize..=x1 as usize]);
+    v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64
+}
+
+/// Where the printed squares end, read off the frame: the whole-square shift
+/// `(dx, dy)` that moves the corner numbering onto the board as printed, or
+/// `None` if the frame does not show enough of the board's edges to say.
+///
+/// The squares run from column -1 to `cols - 1` (row -1 to `rows - 1`), and past them
+/// the margin is plain white. So the squares in the column just beyond each
+/// side are a checker column under a wrong numbering and blank under the right
+/// one. Each column (row) of squares is read at its squares' centres, each
+/// placed by an affine fitted to the accepted corners nearest it, so the read
+/// follows lens distortion that the one homography cannot: on raw frames that
+/// error reaches a third of a square at the board's edge, enough to read the
+/// margin off the sheet. A column's checker strength is the median, over its
+/// squares, of each square's mean minus its two neighbours' along the column,
+/// signed by the printed parity, as a fraction of the interior columns'.
+///
+/// A turn of 180° plus a one-square shift lands every square on one of its own
+/// shade, and only the margin tells the two apart: on raw frame P1290003 the
+/// lattice step took it (see `raw_frame_is_numbered_as_printed`).
+fn numbering_offset(b: &Board, gf: &Img, acc: &[Option<[f64; 2]>]) -> Option<(i64, i64)> {
+    let sq = b.square;
+    let (nc, nr) = (b.cols as i64, b.rows as i64);
+    let mut affines: std::collections::HashMap<(i64, i64), Option<Matrix3<f64>>> =
+        std::collections::HashMap::new();
+    let mut read = |i: i64, j: i64| -> f64 {
+        // Square (i, j) spans [i, i + 1] x [j, j + 1] squares; place it by the
+        // accepted corners about its nearest corner.
+        let key = (j.clamp(0, nr - 1), i.clamp(0, nc - 1));
+        let a = *affines.entry(key).or_insert_with(|| {
+            local_affine(b, acc, key.0, key.1, 2, false)
+                .or_else(|| local_affine(b, acc, key.0, key.1, 3, false))
+        });
+        let Some(a) = a else { return f64::NAN };
+        let p = project(&a, (i as f64 + 0.5) * sq, (j as f64 + 0.5) * sq);
+        let side = (a[(0, 0)].hypot(a[(1, 0)]) * sq).min(a[(0, 1)].hypot(a[(1, 1)]) * sq);
+        box_at(gf, p, 0.2 * side)
+    };
+    // Checker strength of the line of squares `line` (columns when `along_x`,
+    // else rows), running over `span`.
+    let mut strength = |along_x: bool, line: i64, span: std::ops::RangeInclusive<i64>| -> f64 {
+        let s: Vec<(i64, f64)> = span
+            .map(|k| {
+                (
+                    k,
+                    if along_x {
+                        read(line, k)
+                    } else {
+                        read(k, line)
+                    },
+                )
+            })
+            .collect();
+        let mut t = Vec::new();
+        for w in s.windows(3) {
+            let (k, v) = w[1];
+            let d = v - 0.5 * (w[0].1 + w[2].1);
+            let light = (line + k).rem_euclid(2) == 1;
+            t.push(if light { d } else { -d });
+        }
+        if t.iter().filter(|v| v.is_finite()).count() < 3 {
+            f64::NAN
+        } else {
+            nan_median(t).unwrap_or(f64::NAN)
+        }
+    };
+    let mut axis = |along_x: bool| -> Option<i64> {
+        let (n, m) = if along_x { (nc, nr) } else { (nr, nc) };
+        // Interior lines set the scale.
+        let inner: Vec<f64> = (1..n - 1)
+            .step_by(3)
+            .map(|l| strength(along_x, l, -1..=m - 1))
+            .collect();
+        let scale = nan_median(inner)?;
+        if scale <= 0.0 {
+            return None;
+        }
+        // Edge lines -2, -1, n - 1, n (n - 1 = cols - 1: the last square column).
+        let edge: Vec<(i64, f64)> = [-2, -1, n - 1, n]
+            .into_iter()
+            .map(|l| (l, (strength(along_x, l, -1..=m - 1) / scale).abs()))
+            .filter(|(_, v)| v.is_finite())
+            .collect();
+        if edge.len() < 2 {
+            return None;
+        }
+        // Squares run over [-1 + d, n - 1 + d]; score each d against what is read.
+        let err = |d: i64| -> f64 {
+            edge.iter()
+                .map(|&(l, v)| {
+                    let want = if (-1 + d..=n - 1 + d).contains(&l) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    (v.min(1.5) - want).powi(2)
+                })
+                .sum()
+        };
+        let mut e: Vec<(f64, i64)> = (-1..=1).map(|d| (err(d), d)).collect();
+        e.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let per = e[0].0 / edge.len() as f64;
+        (per < 0.15 && e[1].0 - e[0].0 > 0.5).then_some(e[0].1)
+    };
+    Some((axis(true)?, axis(false)?))
+}
+
 // ------------------------------------------------------------------ pipeline
 
 /// Fit the board from each init and keep the pose with the best
@@ -1728,7 +1876,27 @@ pub fn fit(b: &Board, g: ArrayView2<u8>, inits: &[Init]) -> Option<BoardFit> {
             corners: None,
         });
     }
-    let corners = refine_corners(b, g, &gf, &h);
+    let (mut init, mut h) = (init, h);
+    let mut corners = refine_corners(b, g, &gf, &h);
+    let mut offset = numbering_offset(b, &gf, &corners.accepted());
+    if let Some((dx, dy)) = offset
+        && (dx, dy) != (0, 0)
+    {
+        // Shift the numbering onto the printed squares; an odd shift swaps
+        // the shades, which the 180° turn (odd 25 + 18 squares) swaps back.
+        let sq = b.square;
+        let mut m = translate(dx as f64 * sq, dy as f64 * sq);
+        if (dx + dy).rem_euclid(2) == 1 {
+            m = flip180(b, &m);
+        }
+        let hm = h * m;
+        h = ecc_global(b, &gf, &hm, &[10.0, 20.0], 150).map_or(hm, |r| r.0);
+        init.push_str("+margin");
+        corners = refine_corners(b, g, &gf, &h);
+        offset = numbering_offset(b, &gf, &corners.accepted());
+    }
+    // Anchored only if the margin was read and agrees with the numbering.
+    corners.anchored &= offset == Some((0, 0));
     Some(BoardFit {
         init,
         h,
@@ -1910,5 +2078,41 @@ mod tests {
         let p = project(&hd, 0.0, 0.0);
         let t = project(&truth, 0.0, 0.0);
         assert!((p[0] - t[0]).hypot(p[1] - t[1]) < 1.0, "{p:?} vs {t:?}");
+    }
+
+    /// Turned 180° and shifted a square, every square lands on one of its
+    /// own shade: only the margin says which numbering is printed.
+    #[test]
+    fn the_margin_fixes_a_turned_and_shifted_numbering() {
+        let b = Board::calib_io_18x25_30mm();
+        let truth = Matrix3::new(0.9, 0.0, 300.0, 0.0, 0.9, 200.0, 0.0, 0.0, 1.0);
+        let g = synth(&b, &truth, 1200, 900, 120.0);
+        let gf = to_float(g.view());
+        let right = refine_corners(&b, g.view(), &gf, &truth);
+        assert_eq!(numbering_offset(&b, &gf, &right.accepted()), Some((0, 0)));
+
+        let wrong = flip180(&b, &(truth * translate(b.square, 0.0)));
+        let turned = refine_corners(&b, g.view(), &gf, &wrong);
+        assert!(turned.ok.iter().filter(|&&k| k).count() > 300);
+        let (dx, dy) = numbering_offset(&b, &gf, &turned.accepted()).unwrap();
+        assert_eq!((dx, dy), (1, 0));
+        let fixed = flip180(&b, &(wrong * translate(dx as f64 * b.square, 0.0)));
+        for (x, y) in [(0.0, 0.0), (690.0, 480.0)] {
+            let (p, t) = (project(&fixed, x, y), project(&truth, x, y));
+            assert!((p[0] - t[0]).hypot(p[1] - t[1]) < 1e-6, "{p:?} vs {t:?}");
+        }
+    }
+
+    /// With the board running off the frame on every side, nothing says
+    /// where the squares end.
+    #[test]
+    fn no_margin_in_view_reads_as_unknown() {
+        let b = Board::calib_io_18x25_30mm();
+        let truth = Matrix3::new(3.0, 0.0, -400.0, 0.0, 3.0, -300.0, 0.0, 0.0, 1.0);
+        let g = synth(&b, &truth, 1200, 900, 120.0);
+        let gf = to_float(g.view());
+        let c = refine_corners(&b, g.view(), &gf, &truth);
+        assert!(c.ok.iter().filter(|&&k| k).count() > 50);
+        assert_eq!(numbering_offset(&b, &gf, &c.accepted()), None);
     }
 }

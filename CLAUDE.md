@@ -32,7 +32,8 @@ src/
   fish/fish_plane_fit.rs           # predict_keypoint_depths() — mask-bounded RANSAC plane fit + local-median fallback
   spatial/types.rs                 # ImageCoord, DepthMap newtypes
   checkerboard/boardfit.rs         # Model-based board fit (locate -> checker search -> sheet
-                                   #   ECC -> lattice -> per-corner ECC -> visible-corner field).
+                                   #   ECC -> lattice -> per-corner ECC -> visible-corner field ->
+                                   #   margin re-read that renumbers a turned+shifted board).
                                    #   Port of 2026-12-20_checkerboard_calibration's boardfit.py;
                                    #   parity on 9 FSL-07 frames recorded in its PR
   checkerboard/{imgproc,template,ecc,subpix,board}.rs
