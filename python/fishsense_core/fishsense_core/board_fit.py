@@ -46,7 +46,9 @@ printed numbering. The reference numbered 002 that way and an ORF decode of
 corners are found, the margin is read beyond each edge, at full resolution
 and placed by the corners themselves (so lens distortion does not move it off
 the sheet); a numbering it contradicts is moved onto the printed squares and
-the corners refitted. On the 9 frames it renumbers 002 alone.
+the corners refitted, kept only if that is a plausible board that loses no
+corner and the margin then agrees (else the original fit stands, unanchored).
+On the 9 frames it renumbers 002 alone.
 
 **Which image.** Pass the frame in the geometry you will calibrate in. For
 camera intrinsics that is the *unrectified* frame; the camera's in-camera
@@ -141,7 +143,8 @@ def fit_board(
 
     Returns None when there is no board: no plausible pose, or the best one
     is no more like a checkerboard than the same board shifted one square
-    (checker specificity under 0.2; real boards score 0.64-1.8).
+    (checker specificity under 0.2; real boards score 0.64-1.8), or
+    a pose was accepted but not one corner passed its checks.
 
     Raises:
         TypeError: The image is not uint8.
@@ -167,6 +170,8 @@ def fit_board(
     if res is None or res["rejected"]:
         return None
     ok = np.asarray(res["ok"], dtype=bool)
+    if not ok.any():
+        return None
     k = np.flatnonzero(ok)
     rows_cols = np.stack([k // board.cols, k % board.cols], axis=1)
     body_points = rows_cols[:, ::-1].astype(np.float64) * board.square_m

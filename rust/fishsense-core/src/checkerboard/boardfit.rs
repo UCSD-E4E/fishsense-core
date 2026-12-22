@@ -60,10 +60,12 @@
 //! reference numbered FSL-07's P1290002 that way (and lost a row), and this
 //! port did the same to the raw decode of P1290003 (and lost a column), both
 //! still `anchored`. `numbering_offset` reads the margin at full resolution,
-//! placed by the corners themselves; on the 9 frames it changes P1290002
-//! alone (408 corners, the reference's 387 under the index map (15 - r,
-//! 23 - c), median 0.11 px apart), and drops `anchored` on P1290008, whose
-//! top row is lost in the surface.
+//! placed by the corners themselves. A renumbering is kept only if the new
+//! pose is plausible, clears the specificity bar, loses no corner and the
+//! margin then agrees; else the original stands, unanchored. On the 9
+//! frames it changes P1290002 alone (408 corners, the reference's 387
+//! under the index map (15 - r, 23 - c), median 0.11 px apart), and
+//! drops `anchored` on P1290008, whose top row is lost in the surface.
 //! The reference's disabled step 5 (`polish`) is not
 //! ported. The independent searches run in parallel, with ties broken in the
 //! reference's loop order, so results do not depend on thread count.
@@ -1876,9 +1878,33 @@ pub fn fit(b: &Board, g: ArrayView2<u8>, inits: &[Init]) -> Option<BoardFit> {
             corners: None,
         });
     }
-    let (mut init, mut h) = (init, h);
-    let mut corners = refine_corners(b, g, &gf, &h);
-    let mut offset = numbering_offset(b, &gf, &corners.accepted());
+    let (init, h, spec, corners) = settle_numbering(b, g, &gf, init, h, spec, |c| {
+        numbering_offset(b, &gf, &c.accepted())
+    });
+    Some(BoardFit {
+        init,
+        h,
+        specificity: spec,
+        rejected: false,
+        corners: Some(corners),
+    })
+}
+
+/// Refine the corners under `h`, read the margin with `read` (in [`fit`],
+/// [`numbering_offset`]; a test can force a misread), and renumber if it
+/// disagrees. Returns the init label, pose, specificity and corners kept.
+#[allow(clippy::too_many_arguments)]
+fn settle_numbering(
+    b: &Board,
+    g: ArrayView2<u8>,
+    gf: &Img,
+    init: String,
+    h: Matrix3<f64>,
+    spec: f64,
+    read: impl Fn(&Corners) -> Option<(i64, i64)>,
+) -> (String, Matrix3<f64>, f64, Corners) {
+    let mut corners = refine_corners(b, g, gf, &h);
+    let offset = read(&corners);
     if let Some((dx, dy)) = offset
         && (dx, dy) != (0, 0)
     {
@@ -1890,20 +1916,27 @@ pub fn fit(b: &Board, g: ArrayView2<u8>, inits: &[Init]) -> Option<BoardFit> {
             m = flip180(b, &m);
         }
         let hm = h * m;
-        h = ecc_global(b, &gf, &hm, &[10.0, 20.0], 150).map_or(hm, |r| r.0);
-        init.push_str("+margin");
-        corners = refine_corners(b, g, &gf, &h);
-        offset = numbering_offset(b, &gf, &corners.accepted());
+        let h2 = ecc_global(b, gf, &hm, &[10.0, 20.0], 150).map_or(hm, |r| r.0);
+        // A misread margin (glare, texture) must not trade a good fit for a
+        // worse one: keep the renumbered fit only if it is a plausible board,
+        // the margin now agrees, and no corner is lost. Otherwise keep the
+        // original, unanchored (`offset` still disagrees).
+        let spec2 = plausible(b, &h2, gf.dim())
+            .then(|| checker_specificity(b, gf, &h2))
+            .flatten()
+            .filter(|&s| s >= ACCEPT);
+        if let Some(spec2) = spec2 {
+            let corners2 = refine_corners(b, g, gf, &h2);
+            let offset2 = read(&corners2);
+            let n_ok = |c: &Corners| c.ok.iter().filter(|&&k| k).count();
+            if offset2 == Some((0, 0)) && n_ok(&corners2) >= n_ok(&corners) {
+                return (format!("{init}+margin"), h2, spec2, corners2);
+            }
+        }
     }
     // Anchored only if the margin was read and agrees with the numbering.
     corners.anchored &= offset == Some((0, 0));
-    Some(BoardFit {
-        init,
-        h,
-        specificity: spec,
-        rejected: false,
-        corners: Some(corners),
-    })
+    (init, h, spec, corners)
 }
 
 /// Find and fit the board with no prior: the outline locator's and the
@@ -2100,6 +2133,56 @@ mod tests {
         for (x, y) in [(0.0, 0.0), (690.0, 480.0)] {
             let (p, t) = (project(&fixed, x, y), project(&truth, x, y));
             assert!((p[0] - t[0]).hypot(p[1] - t[1]) < 1e-6, "{p:?} vs {t:?}");
+        }
+    }
+
+    /// A margin misread (glare or texture beyond an edge reading as squares)
+    /// must not trade a good fit for a turned one: the renumbered pose is
+    /// kept only if the margin then agrees and it loses no corners.
+    #[test]
+    fn a_misread_margin_keeps_the_original_fit() {
+        let b = Board::calib_io_18x25_30mm();
+        let truth = Matrix3::new(0.9, 0.0, 300.0, 0.0, 0.9, 200.0, 0.0, 0.0, 1.0);
+        let g = synth(&b, &truth, 1200, 900, 120.0);
+        let gf = to_float(g.view());
+        let before = refine_corners(&b, g.view(), &gf, &truth);
+        let calls = std::cell::Cell::new(0);
+        let (init, h, spec, c) = settle_numbering(&b, g.view(), &gf, "t".into(), truth, 1.0, |c| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Some((1, 0))
+            } else {
+                numbering_offset(&b, &gf, &c.accepted())
+            }
+        });
+        assert_eq!(init, "t");
+        assert_eq!(h, truth);
+        assert_eq!(spec, 1.0);
+        assert_eq!(c.ok, before.ok);
+        assert_eq!(c.points, before.points);
+        assert!(
+            !c.anchored,
+            "the margin disagreed, so the numbering is not confirmed"
+        );
+    }
+
+    /// The renumbering itself still goes through when the margin is right.
+    #[test]
+    fn a_turned_numbering_is_settled_onto_the_print() {
+        let b = Board::calib_io_18x25_30mm();
+        let truth = Matrix3::new(0.9, 0.0, 300.0, 0.0, 0.9, 200.0, 0.0, 0.0, 1.0);
+        let g = synth(&b, &truth, 1200, 900, 120.0);
+        let gf = to_float(g.view());
+        let wrong = flip180(&b, &(truth * translate(b.square, 0.0)));
+        let (init, h, spec, c) = settle_numbering(&b, g.view(), &gf, "t".into(), wrong, 1.0, |c| {
+            numbering_offset(&b, &gf, &c.accepted())
+        });
+        assert_eq!(init, "t+margin");
+        assert!(spec >= ACCEPT);
+        assert!(c.anchored);
+        for (x, y) in [(0.0, 0.0), (690.0, 480.0)] {
+            let (p, t) = (project(&h, x, y), project(&truth, x, y));
+            assert!((p[0] - t[0]).hypot(p[1] - t[1]) < 0.5, "{p:?} vs {t:?}");
         }
     }
 
