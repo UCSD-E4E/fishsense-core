@@ -1,5 +1,19 @@
 # Changelog
 
+## [4.4.0](https://github.com/UCSD-E4E/fishsense-core/compare/fishsense-core-v4.3.2...fishsense-core-v4.4.0) (2026-12-22)
+
+
+### Features
+
+* **checkerboard:** port the model-based board fit to Rust ([a59e2c8](https://github.com/UCSD-E4E/fishsense-core/commit/a59e2c8f7721000fd37624b85eb52db40eabbdb4))
+
+
+### Bug Fixes
+
+* **checkerboard:** keep a renumbered fit only if it is confirmed ([80d7932](https://github.com/UCSD-E4E/fishsense-core/commit/80d7932a89a39ee966177838187c7778fe744453))
+* **checkerboard:** read the margin to number a turned and shifted board ([dcfedfc](https://github.com/UCSD-E4E/fishsense-core/commit/dcfedfc169ccd7a7659026c3a696bdf79972c740))
+* **checkerboard:** refit each corner patch without what the board cannot explain ([c317474](https://github.com/UCSD-E4E/fishsense-core/commit/c31747411bcdce4e12f485d16bab109eba2664c3))
+
 ## [4.3.2](https://github.com/UCSD-E4E/fishsense-core/compare/fishsense-core-v4.3.1...fishsense-core-v4.3.2) (2026-10-25)
 
 
