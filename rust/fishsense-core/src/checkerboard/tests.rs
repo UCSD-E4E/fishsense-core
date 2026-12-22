@@ -13,6 +13,8 @@ use super::ecc::{EccError, Motion, find_transform_ecc};
 use super::imgproc::{Img, gaussian_blur, project, sep_filter};
 use super::subpix::corner_subpix;
 
+type Cover = std::sync::Arc<dyn Fn(f64, f64) -> Option<f32> + Send + Sync>;
+
 #[derive(Clone)]
 struct Scene {
     /// Gaussian blur sigma, px.
@@ -25,6 +27,9 @@ struct Scene {
     noise: f32,
     /// Bright glare disks: centre (px), radius (px).
     glare: Vec<([f64; 2], f64)>,
+    /// Anything else in front of the board: pixel (x, y) -> its value
+    /// (reflectance units, before blur), or None where it is clear.
+    cover: Vec<Cover>,
 }
 
 impl Default for Scene {
@@ -35,6 +40,7 @@ impl Default for Scene {
             contrast: 120.0,
             noise: 1.0,
             glare: vec![],
+            cover: vec![],
         }
     }
 }
@@ -75,6 +81,13 @@ fn paint(b: &Board, h: &Matrix3<f64>, w: usize, hh: usize, sc: &Scene) -> Array2
         for ((y, x), v) in img.indexed_iter_mut() {
             if (x as f64 - c[0]).hypot(y as f64 - c[1]) < r {
                 *v = 1.15;
+            }
+        }
+    }
+    for f in &sc.cover {
+        for ((y, x), v) in img.indexed_iter_mut() {
+            if let Some(c) = f(x as f64, y as f64) {
+                *v = c;
             }
         }
     }
@@ -208,17 +221,14 @@ fn faint_and_small_boards_are_found_and_indexed() {
     eprintln!("{}", report.join("\n"));
 }
 
-/// Glare over a patch of squares: the corners under it are dropped, and the
-/// corners clear of it are unaffected.
-///
-/// Known limitation, inherited: corners within about a square of the
-/// glare's edge are kept (local_corr ~0.95) but pulled up to 1.7 px toward
-/// it, and so is one corner 20 px inside it. The reference's
-/// `refine_corners` does exactly the same on this image (same 398 corners,
-/// same 26 over 0.3 px, the two within 0.001 px), so this pins the port, not
-/// a fix; the bound below only catches it getting worse.
+/// Glare over a patch of squares: corners whose crossing it hides are
+/// dropped, and the corners kept are right up to its edge. The reference
+/// (and this port before the occlusion refit) kept corners within a square
+/// of the glare pulled up to 1.7 px toward it, local_corr ~0.95: the patch
+/// mask was per square, and a printed-light square under glare passed as
+/// visible. Measured now: worst kept corner 0.36 px, (10, 14), on the rim.
 #[test]
-fn glare_drops_the_corners_under_it() {
+fn glare_drops_the_corners_under_it_and_spares_the_rest() {
     let b = Board::calib_io_18x25_30mm();
     let truth = pose(&b, 25.0, -3.0, 700.0, 500.0);
     // Over corner (8, 12) (row, col), radius 2.2 squares.
@@ -231,33 +241,37 @@ fn glare_drops_the_corners_under_it() {
     let res = detect(&b, g.view(), &[]).expect("a pose");
     assert!(!res.rejected);
     let c = res.corners.unwrap();
-    let (mut near, mut far) = (vec![], vec![]);
+    let (mut bad, mut clear, mut clear_ok) = (vec![], 0, 0);
     for k in 0..b.n_corners() {
         let t = project(&truth, b.obj(k)[0], b.obj(k)[1]);
         let dist = (t[0] - centre[0]).hypot(t[1] - centre[1]);
-        if dist < radius - 25.0 {
+        if dist < radius - 5.0 {
             assert!(
                 !c.ok[k],
-                "corner {:?}, deep under the glare, was accepted",
+                "corner {:?}, under the glare, was accepted",
                 b.rc(k)
             );
         }
+        if dist > radius + 12.5 {
+            clear += 1;
+            clear_ok += usize::from(c.ok[k]);
+        }
         if c.ok[k] {
             let e = (c.points[k][0] - t[0]).hypot(c.points[k][1] - t[1]);
-            if dist > radius + 2.0 * 25.0 {
-                far.push(e)
-            } else {
-                near.push(e)
+            if e >= 0.4 {
+                bad.push((b.rc(k), (e * 100.0).round() / 100.0, dist.round()));
             }
         }
     }
-    assert!(max(&far) < 0.3, "clear of the glare: max {}", max(&far));
     assert!(
-        max(&near) < 2.0,
-        "next to the glare: max {} (measured 1.71)",
-        max(&near)
+        bad.is_empty(),
+        "off by >= 0.4 px ((row, col), px, px from the glare centre): {bad:?}"
     );
-    assert!((368..408).contains(&n_ok(&c)), "{} ok", n_ok(&c));
+    // Every corner half a square clear of the glare is still measured.
+    assert!(
+        clear_ok + 2 >= clear,
+        "{clear_ok} of {clear} corners clear of the glare kept"
+    );
 }
 
 /// A board running a quarter of its width off the frame: the visible part
@@ -425,8 +439,26 @@ fn field_effect(sc: &Scene) -> (f64, f64, f64) {
     let truth = pose(&b, 30.0, 3.0, 700.0, 500.0);
     let g = paint(&b, &truth, 1400, 1000, sc);
     let gf = g.mapv(|v| v as f32 / 255.0);
-    let on = refine_corners_impl(&b, g.view(), &gf, &truth, true);
-    let off = refine_corners_impl(&b, g.view(), &gf, &truth, false);
+    let on = refine_corners_impl(
+        &b,
+        g.view(),
+        &gf,
+        &truth,
+        Steps {
+            occlusion: true,
+            field: true,
+        },
+    );
+    let off = refine_corners_impl(
+        &b,
+        g.view(),
+        &gf,
+        &truth,
+        Steps {
+            occlusion: true,
+            field: false,
+        },
+    );
     let (mut d_on, mut d_off, mut shift) = (vec![], vec![], vec![]);
     for k in 0..b.n_corners() {
         if on.ok[k] && off.ok[k] {
@@ -562,4 +594,170 @@ fn corner_ecc_falls_back_to_affine_from_the_start() {
     assert_eq!(got.map(|g| g.1), Some(0.8));
     // Both fail.
     assert!(ecc_homography_then_affine(w0, |_, _| Err(EccError::NoOverlap)).is_none());
+}
+
+// ------------------------------------------------------------- occluders
+//
+// Synthetic versions of what covers real boards (FSL-07: a hand at the
+// edge, a cable across, the water surface's reflection over the top margin;
+// and glare). Each is checked with the occlusion refit off, to show the scene
+// exercises the problem, and on. Step 6 only, from the true pose.
+
+const OCC_POSE: (f64, f64, f64, f64) = (25.0, -3.0, 700.0, 500.0);
+
+/// `((row, col), error px)` per accepted corner.
+type CornerErrors = Vec<((usize, usize), f64)>;
+
+/// Step 6 on `sc`, refit on or off: the corners and, for each accepted one,
+/// `((row, col), error px)`.
+fn refine_scene(sc: &Scene, occlusion: bool) -> (Corners, CornerErrors) {
+    let b = Board::calib_io_18x25_30mm();
+    let (sq, deg, cx, cy) = OCC_POSE;
+    let truth = pose(&b, sq, deg, cx, cy);
+    let g = paint(&b, &truth, 1400, 1000, sc);
+    let gf = g.mapv(|v| v as f32 / 255.0);
+    let c = refine_corners_impl(
+        &b,
+        g.view(),
+        &gf,
+        &truth,
+        Steps {
+            occlusion,
+            field: true,
+        },
+    );
+    let e = (0..b.n_corners())
+        .filter(|&k| c.ok[k])
+        .map(|k| {
+            let t = project(&truth, b.obj(k)[0], b.obj(k)[1]);
+            (
+                b.rc(k),
+                (c.points[k][0] - t[0]).hypot(c.points[k][1] - t[1]),
+            )
+        })
+        .collect();
+    (c, e)
+}
+
+fn worst(e: &[((usize, usize), f64)]) -> f64 {
+    e.iter().map(|x| x.1).fold(0.0, f64::max)
+}
+
+fn p95(e: &[((usize, usize), f64)]) -> f64 {
+    let mut v: Vec<f64> = e.iter().map(|x| x.1).collect();
+    v.sort_by(f64::total_cmp);
+    v[v.len() * 95 / 100]
+}
+
+fn true_pose() -> Matrix3<f64> {
+    let (sq, deg, cx, cy) = OCC_POSE;
+    pose(&Board::calib_io_18x25_30mm(), sq, deg, cx, cy)
+}
+
+/// Nothing to refit for: the refit must change nothing at all.
+#[test]
+fn occlusion_refit_leaves_a_clean_board_alone() {
+    let (on, _) = refine_scene(&Scene::default(), true);
+    let (off, _) = refine_scene(&Scene::default(), false);
+    assert_eq!(on.ok, off.ok);
+    assert_eq!(on.points, off.points);
+}
+
+/// Fingers over the left edge, rows 0-5. Measured: off, column 0 up to
+/// 0.77 px; on, 0.35 px.
+#[test]
+fn a_hand_over_the_edge_no_longer_pulls_its_corners() {
+    let h = true_pose();
+    let fingers: Vec<[f64; 2]> = [(-40.0, 25.0), (-35.0, 50.0), (-38.0, 75.0), (-20.0, 95.0)]
+        .iter()
+        .map(|&(x, y)| project(&h, x, y))
+        .collect();
+    let sc = Scene {
+        cover: vec![std::sync::Arc::new(move |x: f64, y: f64| {
+            fingers
+                .iter()
+                .any(|f| (x - f[0]).hypot(y - f[1]) < 22.0)
+                .then_some(0.12f32)
+        }) as Cover],
+        ..Scene::default()
+    };
+    let (_, off) = refine_scene(&sc, false);
+    assert!(
+        worst(&off) > 0.6,
+        "the scene should bias the old fit ({})",
+        worst(&off)
+    );
+    let (c, on) = refine_scene(&sc, true);
+    assert!(worst(&on) < 0.4, "max {} px: {on:?}", worst(&on));
+    assert!(n_ok(&c) >= 406, "{} ok", n_ok(&c));
+}
+
+/// An 8 px cable across the board, partly lying along a printed edge,
+/// which no pixel test can tell from a displaced edge: the refit keeps
+/// every corner and tightens the tail (p95 0.20 -> 0.16 px), but does not
+/// remove the worst (~0.6 px either way).
+#[test]
+fn a_cable_across_the_board_keeps_its_corners() {
+    let h = true_pose();
+    let pts: Vec<[f64; 2]> = (0..=40)
+        .map(|i| {
+            let t = i as f64 / 40.0;
+            let (x, y) = if t < 0.3 {
+                (90.0 + 100.0 * t, -20.0 + 800.0 * t)
+            } else {
+                (
+                    120.0 + 600.0 * (t - 0.3) / 0.7,
+                    220.0 - 40.0 * (t - 0.3) / 0.7,
+                )
+            };
+            project(&h, x, y)
+        })
+        .collect();
+    let seg = |p: [f64; 2], a: [f64; 2], c: [f64; 2]| {
+        let (dx, dy) = (c[0] - a[0], c[1] - a[1]);
+        let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+    };
+    let sc = Scene {
+        cover: vec![std::sync::Arc::new(move |x: f64, y: f64| {
+            pts.windows(2)
+                .any(|w| seg([x, y], w[0], w[1]) < 4.0)
+                .then_some(0.1f32)
+        }) as Cover],
+        ..Scene::default()
+    };
+    let (_, off) = refine_scene(&sc, false);
+    assert!(
+        p95(&off) > 0.18,
+        "the scene should bias the old fit ({})",
+        p95(&off)
+    );
+    let (c, on) = refine_scene(&sc, true);
+    assert_eq!(n_ok(&c), 408);
+    assert!(p95(&on) < 0.17, "p95 {} px", p95(&on));
+    assert!(worst(&on) < 0.7, "max {} px", worst(&on));
+}
+
+/// A rippled reflection over the top margin, reaching into the outer ring.
+/// Measured: max 0.27 -> 0.19 px.
+#[test]
+fn a_reflection_over_the_margin_is_masked() {
+    let hi = true_pose().try_inverse().unwrap();
+    let sc = Scene {
+        cover: vec![std::sync::Arc::new(move |x: f64, y: f64| {
+            let p = project(&hi, x, y);
+            (p[1] < -40.0 + 12.0 * (p[0] / 35.0).sin() && p[1] > -120.0)
+                .then(|| (0.6 + 0.5 * (0.31 * x).sin() * (0.23 * y + 0.1 * x).cos()) as f32)
+        }) as Cover],
+        ..Scene::default()
+    };
+    let (_, off) = refine_scene(&sc, false);
+    let (c, on) = refine_scene(&sc, true);
+    assert_eq!(n_ok(&c), 408);
+    assert!(
+        worst(&on) < 0.22 && worst(&on) < worst(&off),
+        "max {} px (off {})",
+        worst(&on),
+        worst(&off)
+    );
 }
