@@ -113,3 +113,29 @@ def test_bgr_frame_fits_as_its_grey(fitted):
     assert res is not None
     np.testing.assert_array_equal(res.rows_cols, fitted.rows_cols)
     np.testing.assert_array_equal(res.image_points, fitted.image_points)
+
+
+def test_a_pose_with_no_corners_is_none(monkeypatch):
+    """A pose can clear specificity while every corner patch fails; that is
+    no board for calibration, not a BoardFit of empty arrays."""
+    board = CALIB_IO_18X25_30MM
+    n = board.rows * board.cols
+    stub = {
+        "rejected": False,
+        "ok": [False] * n,
+        "points": [[0.0, 0.0]] * n,
+        "homography": np.eye(3),
+        "specificity": 0.9,
+        "local_corr": [-1.0] * n,
+        "anchored": False,
+        "visible": np.zeros((board.rows + 2, board.cols + 2), bool),
+        "init": "stub",
+    }
+
+    class _Native:  # pylint: disable=too-few-public-methods
+        @staticmethod
+        def fit_board(*_args):
+            return stub
+
+    monkeypatch.setattr("fishsense_core.board_fit._native_checkerboard", _Native)
+    assert fit_board(np.zeros((100, 100), np.uint8)) is None
