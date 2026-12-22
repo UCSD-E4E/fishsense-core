@@ -20,14 +20,14 @@ calibration constraint its corners score 0.24 px rms, against 0.51 px for an
 OpenCV-based pipeline and 0.75-0.98 px for ``cornerSubPix``. Without its one
 addition (below) this Rust port reproduced the reference on 9 of those frames:
 the same verdict and the same accepted corners on every frame, positions
-within 0.004 px median and 0.05 px p95. Two deliberate fixes to the
+within 0.004 px median and 0.05 px p95. Three deliberate fixes to the
 reference: a pose whose one-square-shifted model is mostly
 off the frame is not scored, where the reference's off-frame sentinel (-1)
 inflated its checker specificity above real boards'; and a pose whose sheet is
 stretched more than 4:1 against the board's own aspect is discarded as
 implausible (on a faint crop of 016 the port's diverged ECC otherwise kept
 such a sliver, which OpenCV's happened to push past the reference's size
-check).
+check); and the numbering is checked against the margin (below).
 
 The addition: each corner's patch fit is checked for pixels the board cannot
 explain (glare, a hand, a cable, the surface's reflection) and refit without
@@ -39,6 +39,15 @@ exactly as it was. On the 9 real frames it moves the corners next to
 occluders, so the port now agrees with the reference to 0.0004-0.03 px median
 rather than 0.004.
 
+The numbering check: a board turned 180° and shifted one square lands every
+square on one of its own shade, and only the white margin tells it from the
+printed numbering. The reference numbered 002 that way and an ORF decode of
+003 fooled the port the same way, both reporting ``anchored``. After the
+corners are found, the margin is read beyond each edge, at full resolution
+and placed by the corners themselves (so lens distortion does not move it off
+the sheet); a numbering it contradicts is moved onto the printed squares and
+the corners refitted. On the 9 frames it renumbers 002 alone.
+
 **Which image.** Pass the frame in the geometry you will calibrate in. For
 camera intrinsics that is the *unrectified* frame; the camera's in-camera
 JPEGs are distortion-corrected and cropped, so a JPEG calibration does not
@@ -48,10 +57,10 @@ must see the rectified frame.
 
 **Indices.** Corner ``(row, col)`` is board-intrinsic: row 0 is the row next
 to the sheet's top margin, and the square up-left of corner (0, 0) is dark,
-both read off the board's margins. When no outer square is visible (the board
-is larger than the frame) ``anchored`` is False and the indices are only
-relative, which calibration tolerates: a whole-square offset only changes the
-pose.
+both read off the board's margins. When the margins cannot be read on both
+axes (the board is larger than the frame, or an edge is lost in the surface)
+``anchored`` is False and the indices are only relative, which calibration
+tolerates: a whole-square offset only changes the pose.
 
 **Cost.** Seconds to tens of seconds per 12-megapixel frame on a laptop CPU,
 spread over all cores; this is a calibration step, run once per capture, not
