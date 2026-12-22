@@ -4,9 +4,14 @@
 //! the reference (`boardfit.py`, 2026-12-20_checkerboard_calibration) found
 //! on exactly those pixels from its own locators; `generate.py` beside them
 //! regenerates them. The port must reach the same verdict, accept the same
-//! corners, and put them where the reference did: measured on 9 full frames,
-//! within 0.004 px median, with single corners of faint boards up to 0.6 px
-//! (a different but equally scored local optimum).
+//! corners, and put them where the reference did, except next to
+//! occluders: there its occlusion refit (`occluded_pixels` in boardfit.rs)
+//! deliberately moves them, to where synthetic boards with known truth say
+//! they belong. Without that refit the port matched the reference on 9 full
+//! frames to 0.004 px median; with it, 0.0004-0.03 px median, single
+//! corners beside a hand, cable or the surface moving up to 2.2 px (5.9 px
+//! on P1290002's bottom row, where the reference's corners were the ones
+//! off their neighbours).
 //!
 //! `p1290006_surface`: the top row runs into the water surface (corners there
 //! are masked or dropped) and the pose needs the lattice correction.
@@ -93,7 +98,9 @@ fn check(case: &str, max_px: f64, max_differ: usize) {
 
 #[test]
 fn matches_reference_on_surface_frame() {
-    check("p1290006_surface", 0.1, 0);
+    // Measured: 16 corners next to the surface and the hand move, up to 0.57
+    // px; the rest agree.
+    check("p1290006_surface", 0.6, 0);
 }
 
 #[test]

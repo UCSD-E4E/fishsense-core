@@ -17,11 +17,11 @@ locators on 16 frames (002-017; in 018-023 the board is not visible, and
 where OpenCV's ``findChessboardCornersSB`` found it on none of the 15 camera
 JPEGs evaluated and 1 of the 15 raw frames. Against a shared-distortion
 calibration constraint its corners score 0.24 px rms, against 0.51 px for an
-OpenCV-based pipeline and 0.75-0.98 px for ``cornerSubPix``. This Rust port
-reproduces the reference on 9 of those frames: the same verdict and the same
-accepted corners on every frame, positions within 0.004 px median and
-0.05 px p95 (one edge corner of the faint frame 014 moved 0.58 px). Two deliberate
-changes from the reference: a pose whose one-square-shifted model is mostly
+OpenCV-based pipeline and 0.75-0.98 px for ``cornerSubPix``. Without its one
+addition (below) this Rust port reproduced the reference on 9 of those frames:
+the same verdict and the same accepted corners on every frame, positions
+within 0.004 px median and 0.05 px p95. Two deliberate fixes to the
+reference: a pose whose one-square-shifted model is mostly
 off the frame is not scored, where the reference's off-frame sentinel (-1)
 inflated its checker specificity above real boards'; and a pose whose sheet is
 stretched more than 4:1 against the board's own aspect is discarded as
@@ -29,8 +29,15 @@ implausible (on a faint crop of 016 the port's diverged ECC otherwise kept
 such a sliver, which OpenCV's happened to push past the reference's size
 check).
 
-Corners within about a square of glare are kept but can be pulled toward it
-(up to 1.7 px in a synthetic test); the reference does exactly the same.
+The addition: each corner's patch fit is checked for pixels the board cannot
+explain (glare, a hand, a cable, the surface's reflection) and refit without
+them. The reference masked whole squares only, and a printed-light square under
+glare passes as visible, so occluders pulled nearby corners up to 1.7 px. On
+synthetic boards with known corners the refit takes glare from 1.71 to 0.36 px
+worst and a hand over the edge from 0.77 to 0.35 px, and leaves a clean board
+exactly as it was. On the 9 real frames it moves the corners next to
+occluders, so the port now agrees with the reference to 0.0004-0.03 px median
+rather than 0.004.
 
 **Which image.** Pass the frame in the geometry you will calibrate in. For
 camera intrinsics that is the *unrectified* frame; the camera's in-camera

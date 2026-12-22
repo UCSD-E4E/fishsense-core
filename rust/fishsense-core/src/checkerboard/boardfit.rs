@@ -24,6 +24,9 @@
 //!    from trusted seeds predicted from their neighbours (which follows lens
 //!    distortion), and corners off their neighbours' prediction by > 5% of a
 //!    square are dropped.
+//!    Not in the reference: each patch fit is checked for pixels the board
+//!    cannot explain (glare, a hand, a cable, a reflection) and refit without
+//!    them; see `occluded_pixels`.
 //! 7. **Shift onto the visible corner**: a patch fit lands on the blur's
 //!    centroid, and this camera's blur is lopsided, so a smooth quadratic
 //!    field fitted to cornerSubPix minus the patch fit moves every corner onto
@@ -39,6 +42,14 @@
 //! whose sheet is stretched more than 4:1 against the board's own aspect is
 //! implausible (see `plausible`); OpenCV's ECC happened to diverge past the
 //! reference's size check on the faint frame where this port's stopped short.
+//! And one addition, the occlusion refit in step 6: the reference masked
+//! only whole squares, and a printed-light square under glare passes as
+//! visible (it is lighter than its neighbours), so glare, a hand over the
+//! edge or a reflection over the margin pulled nearby corners up to 1.7 px.
+//! On synthetic boards with known truth the refit takes glare from 1.71 to
+//! 0.36 px worst and a hand from 0.77 to 0.35, and changes nothing on a
+//! clean board; on real frames it moves corners next to occluders (median
+//! agreement with the reference 0.0004-0.03 px instead of <= 0.004).
 //! The reference's disabled step 5 (`polish`) is not
 //! ported. The independent searches run in parallel, with ties broken in the
 //! reference's loop order, so results do not depend on thread count.
@@ -53,7 +64,7 @@ use super::board::{Board, render};
 use super::ecc::{Motion, find_transform_ecc};
 use super::imgproc::{
     Img, crop_replicate, cv_round, gaussian_blur, is_convex, nan_median, pad_constant, project,
-    resize_area, resize_area_u8, rotate90_cw, warp_forward,
+    resize_area, resize_area_u8, rotate90_cw, warp_forward, warp_inverse,
 };
 use super::subpix::corner_subpix;
 use super::template::{ImageSpectrum, max_loc};
@@ -1146,7 +1157,7 @@ fn visible_corner_field(
 /// Per-corner refinement that copes with occlusion and lens distortion; see
 /// the module docs, steps 6-7.
 pub fn refine_corners(b: &Board, g: ArrayView2<u8>, gf: &Img, h: &Matrix3<f64>) -> Corners {
-    refine_corners_impl(b, g, gf, h, true)
+    refine_corners_impl(b, g, gf, h, Steps::default())
 }
 
 /// A corner patch's ECC: homography first, since on close boards perspective
@@ -1165,15 +1176,201 @@ pub(crate) fn ecc_homography_then_affine(
     run(Motion::Affine, &mut w).ok().map(|c| (w, c))
 }
 
-/// [`refine_corners`], with step 7 (the visible-corner shift) switchable for
-/// tests.
+/// Pixels of a fitted corner patch that the board cannot explain: glare,
+/// weed, a fish. `templ` is the rendered patch, `mask` the pixels it was fit
+/// on, `seen` the image warped into the patch's frame by the fit, `edge_px`
+/// each pixel's distance to the nearest printed edge, `band` the blur band
+/// around an edge.
+///
+/// Each pixel's excess: inside a square, its distance from the printed
+/// level there (the dark and light levels are medians over the squares'
+/// interiors, so the outliers cannot drag them); within the band of an
+/// edge, where a blurred or slightly misregistered edge legitimately takes
+/// any value between the two levels, how far it lies outside that range.
+/// The excess is averaged over a window the band's size, and flagged where
+/// that average exceeds a tenth of the board's contrast (or the patch's own
+/// typical level plus 6 robust spreads, if more). Averaging is what tells an
+/// occluder from texture: glare is a solid region and keeps its level, while
+/// print grain, noise and JPEG ringing are scattered pixels and do not (on
+/// a clean real board, single pixels pass a tenth of contrast in most
+/// patches). Flags are grown by the band, which an occluder's blurred rim
+/// spans. `None` when under 20 pixels are flagged.
+///
+/// Square-level visibility misses these: a printed-light square under glare
+/// is lighter than its neighbours, as a light square should be, and half a
+/// square can be glare and the other half good.
+fn occluded_pixels(
+    templ: &Img,
+    mask: &Array2<u8>,
+    seen: &Img,
+    edge_px: &Array2<f32>,
+    band: f32,
+) -> Option<Array2<bool>> {
+    let used = |p: (usize, usize)| mask[p] != 0 && seen[p].is_finite();
+    let interior = |p: (usize, usize)| used(p) && edge_px[p] > band;
+    let level = |light: bool| {
+        nan_median(
+            templ
+                .indexed_iter()
+                .filter(|&(p, &t)| interior(p) && (t >= 0.5) == light)
+                .map(|(p, _)| seen[p] as f64),
+        )
+    };
+    let (dark, light) = (level(false)?, level(true)?);
+    let gain = light - dark;
+    let (lo, hi) = (dark.min(light), dark.max(light));
+    let excess = Array2::from_shape_fn(templ.dim(), |p| {
+        let v = seen[p] as f64;
+        if !used(p) {
+            f64::NAN
+        } else if edge_px[p] > band {
+            (v - gain * templ[p] as f64 - dark).abs()
+        } else {
+            (v - hi).max(lo - v).max(0.0)
+        }
+    });
+    let r = band.ceil() as usize;
+    let smooth = box_mean(&excess, r);
+    let typical: Vec<f64> = smooth
+        .indexed_iter()
+        .filter(|&(p, v)| interior(p) && v.is_finite())
+        .map(|(_, &v)| v)
+        .collect();
+    let base = nan_median(typical.iter().copied())?;
+    let spread = 1.4826 * nan_median(typical.iter().map(|v| (v - base).abs()))?;
+    let thr = (gain.abs() / 10.0).max(base + 6.0 * spread);
+    let flag = Array2::from_shape_fn(templ.dim(), |p| used(p) && smooth[p] > thr);
+    if flag.iter().filter(|&&f| f).count() < 20 {
+        return None;
+    }
+    Some(dilate(&flag, r))
+}
+
+/// Mean of the finite values in each `(2r + 1)^2` window; NaN where under
+/// half the window is finite.
+fn box_mean(v: &Array2<f64>, r: usize) -> Array2<f64> {
+    let (h, w) = v.dim();
+    // Summed-area tables of the values and of the count, one row/col padded.
+    let mut sum = Array2::<f64>::zeros((h + 1, w + 1));
+    let mut cnt = Array2::<f64>::zeros((h + 1, w + 1));
+    for y in 0..h {
+        for x in 0..w {
+            let (a, c) = if v[[y, x]].is_finite() {
+                (v[[y, x]], 1.0)
+            } else {
+                (0.0, 0.0)
+            };
+            sum[[y + 1, x + 1]] = a + sum[[y, x + 1]] + sum[[y + 1, x]] - sum[[y, x]];
+            cnt[[y + 1, x + 1]] = c + cnt[[y, x + 1]] + cnt[[y + 1, x]] - cnt[[y, x]];
+        }
+    }
+    let rect = |t: &Array2<f64>, y0: usize, y1: usize, x0: usize, x1: usize| {
+        t[[y1, x1]] - t[[y0, x1]] - t[[y1, x0]] + t[[y0, x0]]
+    };
+    Array2::from_shape_fn((h, w), |(y, x)| {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+        let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+        let n = rect(&cnt, y0, y1, x0, x1);
+        if 2.0 * n < ((y1 - y0) * (x1 - x0)) as f64 {
+            f64::NAN
+        } else {
+            rect(&sum, y0, y1, x0, x1) / n
+        }
+    })
+}
+
+/// Per pixel, how many of `m` are set in its `(2r + 1)^2` window (clipped to
+/// the image), and how many cells that window has: a summed-area table, so
+/// the cost does not grow with `r`.
+fn window_counts(m: &Array2<bool>, r: usize) -> Array2<(u32, u32)> {
+    let (h, w) = m.dim();
+    let mut sat = Array2::<u32>::zeros((h + 1, w + 1));
+    for y in 0..h {
+        for x in 0..w {
+            sat[[y + 1, x + 1]] =
+                u32::from(m[[y, x]]) + sat[[y, x + 1]] + sat[[y + 1, x]] - sat[[y, x]];
+        }
+    }
+    Array2::from_shape_fn((h, w), |(y, x)| {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+        let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+        let set = sat[[y1, x1]] + sat[[y0, x0]] - sat[[y0, x1]] - sat[[y1, x0]];
+        (set, ((y1 - y0) * (x1 - x0)) as u32)
+    })
+}
+
+/// Grow `m` by a `(2r + 1)^2` square.
+fn dilate(m: &Array2<bool>, r: usize) -> Array2<bool> {
+    window_counts(m, r).mapv(|(set, _)| set > 0)
+}
+
+/// Morphological opening of `m` by a `(2r + 1)^2` square: what is left of
+/// it after removing everything narrower than the square.
+fn open_bool(m: &Array2<bool>, r: usize) -> Array2<bool> {
+    let eroded = window_counts(m, r).mapv(|(set, cells)| set == cells);
+    dilate(&eroded, r)
+}
+
+/// Is the crossing at `c` (patch px) pinned from both sides under `mask`:
+/// each of the four edge arms leaving it (the patch is axis-aligned with
+/// the board) at least 40% unmasked between 0.15 and 1 square (`sq_px`)
+/// out? Then an occluder across the crossing leaves it interpolated between
+/// the edges beyond, as a cable does; one over it and one side of it (glare
+/// reaching past the crossing) would leave it extrapolated, and it is not
+/// measured.
+fn arms_seen(mask: &Array2<u8>, c: [f64; 2], sq_px: f64) -> bool {
+    let (h, w) = mask.dim();
+    [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+        .iter()
+        .all(|&(dx, dy): &(f64, f64)| {
+            let (mut n, mut seen) = (0usize, 0usize);
+            let steps = sq_px.ceil() as usize;
+            for i in 0..=steps {
+                let t = i as f64;
+                if t < 0.15 * sq_px {
+                    continue;
+                }
+                for o in -2i32..=2 {
+                    let (x, y) = (c[0] + dx * t - dy * o as f64, c[1] + dy * t + dx * o as f64);
+                    let (xi, yi) = (x.round(), y.round());
+                    if xi < 0.0 || yi < 0.0 || xi >= w as f64 || yi >= h as f64 {
+                        continue;
+                    }
+                    n += 1;
+                    seen += usize::from(mask[[yi as usize, xi as usize]] != 0);
+                }
+            }
+            n > 0 && seen as f64 >= 0.4 * n as f64
+        })
+}
+
+/// Optional steps of [`refine_corners`], switchable for tests: the occlusion
+/// refit in each corner fit (see `occluded_pixels`) and step 7, the
+/// visible-corner shift.
+#[derive(Clone, Copy)]
+pub(crate) struct Steps {
+    pub occlusion: bool,
+    pub field: bool,
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            occlusion: true,
+            field: true,
+        }
+    }
+}
+
+/// [`refine_corners`] with its optional steps chosen.
 pub(crate) fn refine_corners_impl(
     b: &Board,
     g: ArrayView2<u8>,
     gf: &Img,
     h: &Matrix3<f64>,
-    field_correct: bool,
+    steps: Steps,
 ) -> Corners {
+    let Steps { occlusion, field } = steps;
     let (half_sq, min_corr, rel_corr, seed_move, grow_move, max_dev) =
         (2i64, 0.2f64, 0.5, 0.15, 0.15, 0.05);
     let (ih, iw) = gf.dim();
@@ -1192,71 +1389,74 @@ pub(crate) fn refine_corners_impl(
 
     // ECC of corner k's (2 hs)^2-square patch from local map `l`:
     // (point, corr, square size px).
-    let fit_one =
-        |vis: &Array2<bool>, k: usize, l: &Matrix3<f64>| -> Option<([f64; 2], f64, f64)> {
-            let r = half_sq as f64 * sq;
-            let [x, y] = b.obj(k);
-            let ppm = affine_scale(l);
-            let pb = cv_round(ppm.ln() / 0.03);
-            let ppm_q = (pb as f64 * 0.03).exp();
-            let rend = render(b, x - r, y - r, x + r, y + r, ppm_q, None, 4);
-            let (th, tw) = rend.img.dim();
-            // Patch mask: on the sheet, and the square under each pixel visible.
-            let col_of = |px: usize| -> usize {
-                let u = x - r + (px as f64 + 0.5) / ppm_q;
-                (((u / sq).floor() as i64).clamp(-1, nc - 1) + 1) as usize
-            };
-            let row_of = |py: usize| -> usize {
-                let v = y - r + (py as f64 + 0.5) / ppm_q;
-                (((v / sq).floor() as i64).clamp(-1, nr - 1) + 1) as usize
-            };
-            let cols: Vec<usize> = (0..tw).map(col_of).collect();
-            let rows: Vec<usize> = (0..th).map(row_of).collect();
-            let tmask = Array2::from_shape_fn((th, tw), |(py, px)| {
-                rend.mask[[py, px]] & u8::from(vis[[rows[py], cols[px]]])
-            });
-            if (tmask.iter().map(|&v| v as usize).sum::<usize>() as f64) < 0.25 * (th * tw) as f64 {
-                return None;
-            }
-            let a3 = l * rend.t;
-            let corners: Vec<[f64; 2]> = [
-                (0.0, 0.0),
-                (tw as f64, 0.0),
-                (0.0, th as f64),
-                (tw as f64, th as f64),
-            ]
+    let fit_one = |vis: &Array2<bool>,
+                   k: usize,
+                   l: &Matrix3<f64>|
+     -> Option<([f64; 2], f64, f64)> {
+        let r = half_sq as f64 * sq;
+        let [x, y] = b.obj(k);
+        let ppm = affine_scale(l);
+        let pb = cv_round(ppm.ln() / 0.03);
+        let ppm_q = (pb as f64 * 0.03).exp();
+        let rend = render(b, x - r, y - r, x + r, y + r, ppm_q, None, 4);
+        let (th, tw) = rend.img.dim();
+        // Patch mask: on the sheet, and the square under each pixel visible.
+        let col_of = |px: usize| -> usize {
+            let u = x - r + (px as f64 + 0.5) / ppm_q;
+            (((u / sq).floor() as i64).clamp(-1, nc - 1) + 1) as usize
+        };
+        let row_of = |py: usize| -> usize {
+            let v = y - r + (py as f64 + 0.5) / ppm_q;
+            (((v / sq).floor() as i64).clamp(-1, nr - 1) + 1) as usize
+        };
+        let cols: Vec<usize> = (0..tw).map(col_of).collect();
+        let rows: Vec<usize> = (0..th).map(row_of).collect();
+        let tmask = Array2::from_shape_fn((th, tw), |(py, px)| {
+            rend.mask[[py, px]] & u8::from(vis[[rows[py], cols[px]]])
+        });
+        if (tmask.iter().map(|&v| v as usize).sum::<usize>() as f64) < 0.25 * (th * tw) as f64 {
+            return None;
+        }
+        let a3 = l * rend.t;
+        let corners: Vec<[f64; 2]> = [
+            (0.0, 0.0),
+            (tw as f64, 0.0),
+            (0.0, th as f64),
+            (tw as f64, th as f64),
+        ]
+        .iter()
+        .map(|&(u, v)| project(&a3, u, v))
+        .collect();
+        let ctr = project(l, x, y);
+        let edge = 0.4 * ppm * sq;
+        if ctr[0] < edge
+            || ctr[1] < edge
+            || ctr[0] > (iw - 1) as f64 - edge
+            || ctr[1] > (ih - 1) as f64 - edge
+        {
+            return None;
+        }
+        let pad = 0.5 * ppm * sq + 4.0;
+        let xmin = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let xmax = corners
             .iter()
-            .map(|&(u, v)| project(&a3, u, v))
-            .collect();
-            let ctr = project(l, x, y);
-            let edge = 0.4 * ppm * sq;
-            if ctr[0] < edge
-                || ctr[1] < edge
-                || ctr[0] > (iw - 1) as f64 - edge
-                || ctr[1] > (ih - 1) as f64 - edge
-            {
-                return None;
-            }
-            let pad = 0.5 * ppm * sq + 4.0;
-            let xmin = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-            let xmax = corners
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::NEG_INFINITY, f64::max);
-            let ymin = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-            let ymax = corners
-                .iter()
-                .map(|p| p[1])
-                .fold(f64::NEG_INFINITY, f64::max);
-            let (bx0, by0) = ((xmin - pad) as i64, (ymin - pad) as i64);
-            let (bx1, by1) = ((xmax + pad) as i64, (ymax + pad) as i64);
-            let crop = crop_replicate(gf.view(), bx0, by0, bx1, by1);
-            let imask = Array2::from_shape_fn(crop.dim(), |(py, px)| {
-                let (gx, gy) = (bx0 + px as i64, by0 + py as i64);
-                u8::from(gx >= 0 && gy >= 0 && gx < iw as i64 && gy < ih as i64)
-            });
-            let w0 = translate(-(bx0 as f64), -(by0 as f64)) * a3;
-            let (w, c) = ecc_homography_then_affine(w0, |motion, w| {
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ymin = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let ymax = corners
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (bx0, by0) = ((xmin - pad) as i64, (ymin - pad) as i64);
+        let (bx1, by1) = ((xmax + pad) as i64, (ymax + pad) as i64);
+        let crop = crop_replicate(gf.view(), bx0, by0, bx1, by1);
+        let imask = Array2::from_shape_fn(crop.dim(), |(py, px)| {
+            let (gx, gy) = (bx0 + px as i64, by0 + py as i64);
+            u8::from(gx >= 0 && gy >= 0 && gx < iw as i64 && gy < ih as i64)
+        });
+        let w0 = translate(-(bx0 as f64), -(by0 as f64)) * a3;
+        let ecc = |tmask: &Array2<u8>| {
+            ecc_homography_then_affine(w0, |motion, w| {
                 find_transform_ecc(
                     rend.img.view(),
                     crop.view(),
@@ -1268,12 +1468,51 @@ pub(crate) fn refine_corners_impl(
                     1e-5,
                     1,
                 )
-            })?;
-            let ti = rend.t.try_inverse()?;
-            let ct = project(&ti, x, y);
-            let q = project(&w, ct[0], ct[1]);
-            Some(([q[0] + bx0 as f64, q[1] + by0 as f64], c, ppm * sq))
+            })
         };
+        let (mut w, mut c) = ecc(&tmask)?;
+        // Refit without what the board cannot explain (see
+        // `occluded_pixels`); twice, as the first refit can expose more.
+        let band = (2.5f64).max(0.15 * ppm_q * sq) as f32;
+        let edge_px = Array2::from_shape_fn((th, tw), |(py, px)| {
+            let to_line = |v: f64, lo: f64, hi: f64| {
+                let g = (v / sq - (v / sq).round()).abs() * sq;
+                g.min((v - lo).abs()).min((v - hi).abs())
+            };
+            let u = x - r + (px as f64 + 0.5) / ppm_q;
+            let v = y - r + (py as f64 + 0.5) / ppm_q;
+            let [sx0, sy0, sx1, sy1] = b.sheet;
+            (to_line(u, sx0, sx1).min(to_line(v, sy0, sy1)) * ppm_q) as f32
+        });
+        let ct = project(&rend.t.try_inverse()?, x, y); // the corner, in patch px
+        let mut tmask = tmask;
+        let mut occluded = false;
+        for _ in 0..if occlusion { 2 } else { 0 } {
+            let seen = warp_inverse(crop.view(), &w, tw, th, f32::NAN);
+            let Some(occ) = occluded_pixels(&rend.img, &tmask, &seen, &edge_px, band) else {
+                break;
+            };
+            occluded = true;
+            tmask.zip_mut_with(&occ, |m, &o| *m &= u8::from(!o));
+            if (tmask.iter().map(|&v| v as usize).sum::<usize>() as f64) < 0.25 * (th * tw) as f64 {
+                return None;
+            }
+            (w, c) = ecc(&tmask)?;
+        }
+        // With part of the patch occluded, the corner must be pinned by
+        // edges on all four sides of it, not extrapolated from one (see
+        // `arms_seen`). Only occluders wider than a square count: a cable
+        // across the crossing leaves it interpolated, and well measured.
+        if occluded {
+            let gone = Array2::from_shape_fn(tmask.dim(), |p| rend.mask[p] != 0 && tmask[p] == 0);
+            let wide = open_bool(&gone, (0.5 * ppm_q * sq).round() as usize);
+            if !arms_seen(&wide.mapv(|o| u8::from(!o)), ct, ppm_q * sq) {
+                return None;
+            }
+        }
+        let q = project(&w, ct[0], ct[1]);
+        Some(([q[0] + bx0 as f64, q[1] + by0 as f64], c, ppm * sq))
+    };
 
     // 1-2. Seeds from the global model.
     let seeds: Vec<Option<([f64; 2], f64, f64)>> = (0..n)
@@ -1408,7 +1647,7 @@ pub(crate) fn refine_corners_impl(
     // 7. Adopt the visible-corner definition.
     let vis_ref = &vis;
     let adj_now = |ri: i64, ci: i64| adj(vis_ref, ri, ci);
-    let field = if field_correct {
+    let field = if field {
         visible_corner_field(b, g, &acc, &adj_now)
     } else {
         None
