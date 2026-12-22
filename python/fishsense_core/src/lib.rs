@@ -1,3 +1,4 @@
+mod checkerboard;
 mod fish;
 mod laser;
 mod models;
@@ -22,6 +23,11 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `add_submodule` uses `__name__` as the attribute key, which would leave
     // the attribute named `fishsense_core._native.fish` — so we set it ourselves.
     let sys_modules = py.import("sys")?.getattr("modules")?.cast_into::<PyDict>()?;
+
+    let checkerboard_mod = PyModule::new(py, "fishsense_core._native.checkerboard")?;
+    checkerboard::register(py, &checkerboard_mod)?;
+    m.setattr("checkerboard", &checkerboard_mod)?;
+    sys_modules.set_item("fishsense_core._native.checkerboard", &checkerboard_mod)?;
 
     let fish_mod = PyModule::new(py, "fishsense_core._native.fish")?;
     fish::register(py, &fish_mod)?;

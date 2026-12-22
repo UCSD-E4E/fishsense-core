@@ -4,3 +4,10 @@ members = [
     "rust/fishsense-core",
     "python/fishsense_core"
 ]
+
+# `cargo test` builds optimised: the checkerboard board fit's tests run
+# hundreds of FFT template matches and ECC alignments, ~25x slower unoptimised
+# (minutes per test). Overflow checks and debug assertions stay on, as in dev;
+# `cargo build` (dev) is unaffected.
+[profile.test]
+opt-level = 3
